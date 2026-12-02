@@ -126,7 +126,9 @@ activity's inventory). Live investigation on this instance found:
 - Fix: `InventoryCache` (class in the file) is a **global, session-lifetime**
   listener registered once on `page` (`page.on("response", inventory_cache.listener)`).
   It accumulates every `m=sync&a=write` response's `delta.Inventory` items
-  (filtered to `invpool == "install"`) indexed by `inv_aid`, for the whole
+  (filtered to `invpool` in `INVENTORY_POOLS`: `"install"` and
+  `"deinstall"`, tagged as `movimiento` INSTALADO/DESINSTALADO) indexed by
+  `inv_aid`, for the whole
   run. `open_activity_and_get_inventory()` just queries this cache after
   opening an activity (and after forcing the "Inventario" tab if still
   empty) instead of listening locally per-call. **Do not revert to a
@@ -137,9 +139,12 @@ activity's inventory). Live investigation on this instance found:
   present for equipment, see business rule below), `"187"` = model, `"200"`
   = description, `invtype == 1` → "Equipos" else "Materiales", `invsn` =
   serial, `quantity`, `invid`/key = inventory id, `inv_aid` = activity id,
-  `invpool` = pool (`"install"` is what's wanted; there's also a "Cliente"/
-  customer pool and a "Recurso"/resource-truck-stock pool that must stay
-  excluded).
+  `invpool` = pool (`"install"` → "Consumo Detallado" sheet, `"deinstall"`
+  → "Equipos Desinstalados" sheet; there's also a "Cliente"/customer pool
+  and a "Recurso"/resource-truck-stock pool that must stay excluded),
+  `inv_change_invid` = on an equipment swap, the installed and deinstalled
+  items point at each other's `invid` (verified live) — used to fill
+  `SERIE_INSTALADA_EN_REEMPLAZO`.
 - **Identification business rule (`_sap_cell_value()`)**: for "Equipos" the
   serial number alone is sufficient identification — OFSC almost never
   exposes a SAP code for equipment in the intercepted data, and that's
@@ -169,6 +174,12 @@ activity's inventory). Live investigation on this instance found:
   re-expands on demand if the target crew isn't visible (the tree can
   re-collapse — see next point), and filters `button.edt-label:visible` to
   skip hidden/virtualized duplicate nodes.
+- **Inactive crews are hidden by default**: the resource-tree filter
+  (`button[aria-label="Mostrar/Ocultar algunos recursos"]`) has an option
+  `div.toa-dropdown-item[name="inactive"]`; it's checked when its first icon
+  has class `toa-icon-resource-tree-filter-selected`. `ensure_show_inactive()`
+  turns it on at startup (only clicks if unchecked), and `select_crew()`
+  re-applies it if a crew is still missing after re-expanding the tree.
 - **`go_to_console()` must use the local breadcrumb, not the global nav
   link.** The global side-menu link
   (`a.global-navigation-item--activities`) works fine from one level deep

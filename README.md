@@ -126,7 +126,7 @@ Excel indicado, y sigue con las que faltan.
 
 ## Salida
 
-Un `.xlsx` con dos hojas:
+Un `.xlsx` con tres hojas:
 
 - **Consumo Detallado**: una fila por material/equipo consumido, con
   cuadrilla, fecha, actividad, orden, cliente, **ciudad**, tipo y estado de
@@ -137,9 +137,14 @@ Un `.xlsx` con dos hojas:
   exige el código SAP. Solo se resalta en amarillo una fila cuando falta
   el dato realmente requerido para ese tipo (Equipos sin serial, o
   Materiales sin código SAP).
+- **Equipos Desinstalados**: una fila por cada ítem de la sección
+  "Desinstalado" de la Lista de inventarios (lo retirado al cliente), con
+  las mismas columnas que la hoja anterior más
+  `SERIE_INSTALADA_EN_REEMPLAZO`: en un cambio de equipo, el serial del
+  equipo nuevo que se instaló en su lugar (vacío si no fue un reemplazo).
 - **Resumen Actividades**: una fila por cada actividad "finalizada" que el
-  script realmente abrió (con su estado, ciudad, y cuántos ítems tuvo —
-  puede ser 0 si de verdad no consumió nada). Las actividades que nunca se
+  script realmente abrió (con su estado, ciudad, y cuántos ítems instaló y
+  desinstaló — puede ser 0 si de verdad no movió nada). Las actividades que nunca se
   abren (administrativas, o en un estado sin consumo esperado) no aparecen
   en ninguna hoja — ver `skip_activity_types` / `estados_con_posible_consumo`
   arriba.

@@ -318,6 +318,45 @@ async def ensure_list_view(page):
         pass
 
 
+async def ensure_show_inactive(page):
+    """Activa en el filtro del árbol de recursos (botón embudo junto a la
+    búsqueda 'Nombre o ID', aria-label 'Mostrar/Ocultar algunos recursos') la
+    opción 'Mostrar recursos de campo, unidades de organización o bloques
+    inactivos'. Sin ella, una cuadrilla marcada como inactiva ni siquiera
+    aparece en el árbol y select_crew() la reporta como no encontrada.
+
+    Cada opción del menú es un div.toa-dropdown-item con name='inactive' /
+    'nonworking' / 'notstarted' / ...; está MARCADA cuando su primer ícono
+    trae la clase 'toa-icon-resource-tree-filter-selected' (✓ en la UI) y
+    desmarcada sin ella (✗). Solo hacemos clic si está desmarcada, para no
+    apagarla si la preferencia ya venía guardada."""
+    await wait_no_overlay(page)
+    btn = page.locator('button[aria-label="Mostrar/Ocultar algunos recursos"]:visible').first
+    try:
+        await btn.wait_for(state="visible", timeout=15000)
+    except Exception:
+        print("  ! No se encontró el filtro de recursos; las cuadrillas inactivas podrían no aparecer.")
+        return
+    item = page.locator('div.toa-dropdown-item[name="inactive"]:visible').first
+    try:
+        await btn.click(timeout=5000)
+        await item.wait_for(state="visible", timeout=5000)
+        selected = await item.locator(".toa-icon-resource-tree-filter-selected").count() > 0
+        if not selected:
+            await item.click(timeout=5000)
+            await page.wait_for_timeout(500)
+        if await item.is_visible():
+            await page.keyboard.press("Escape")
+        if not selected:
+            # Mostrar inactivos recarga el árbol (m=Provider&a=opentree...).
+            try:
+                await page.wait_for_load_state("networkidle", timeout=30000)
+            except PWTimeout:
+                pass
+    except Exception as e:
+        print(f"  ! No se pudo activar 'Mostrar recursos inactivos': {e}")
+
+
 async def set_date(page, target_date: str):
     """target_date: 'YYYY-MM-DD'. Usa las flechas Anterior/Siguiente del selector
     de fecha (div.toolbar-datepicker-wrapper) hasta llegar a la fecha, comparando
@@ -440,6 +479,12 @@ async def select_crew(page, crew_code: str):
         await expand_crew_tree(page)
         loc = page.locator(f'button.edt-label:visible:has-text("{crew_code}")').first
     if await loc.count() == 0:
+        # Una recarga completa de la SPA puede haber reseteado también el
+        # filtro de recursos inactivos (ver ensure_show_inactive).
+        await ensure_show_inactive(page)
+        await expand_crew_tree(page)
+        loc = page.locator(f'button.edt-label:visible:has-text("{crew_code}")').first
+    if await loc.count() == 0:
         loc = page.get_by_text(crew_code, exact=True).first
     if await loc.count() == 0:
         return None
@@ -504,10 +549,20 @@ def _is_sync_write(resp):
     return "m=sync" in resp.url and "a=write" in resp.url
 
 
+# invpool -> sección de "Lista de inventarios" que nos interesa. Se excluyen
+# el pool del cliente ("customer") y el stock del camión ("provider").
+INVENTORY_POOLS = {"install": "INSTALADO", "deinstall": "DESINSTALADO"}
+
+
 def _parse_inventory_item(inv_id, it):
     invtype = it.get("invtype")
     sap_raw = it.get("186")
+    change = it.get("inv_change_invid")
     return {
+        "movimiento": INVENTORY_POOLS[it.get("invpool")],
+        # En un cambio de equipo, el instalado y el desinstalado se apuntan
+        # mutuamente con inv_change_invid (verificado en vivo).
+        "id_cambio": str(change) if change not in (None, "") else "",
         "tipo": "Equipos" if invtype == 1 else "Materiales",
         "descripcion": it.get("200") or "",
         "modelo": it.get("187") or "",
@@ -550,8 +605,8 @@ class InventoryCache:
                 continue
             inv = (data.get("delta") or {}).get("Inventory") or {}
             for inv_id, it in inv.items():
-                if it.get("invpool") != "install":
-                    continue  # solo lo INSTALADO (no "Recurso"/"Cliente")
+                if it.get("invpool") not in INVENTORY_POOLS:
+                    continue  # solo INSTALADO/DESINSTALADO (no "Recurso"/"Cliente")
                 aid_str = str(it.get("inv_aid"))
                 item = _parse_inventory_item(inv_id, it)
                 self.by_aid.setdefault(aid_str, {})[item["id_inventario"]] = item
@@ -563,7 +618,7 @@ class InventoryCache:
 
 async def open_activity_and_get_inventory(page, aid: str, inventory_cache: InventoryCache):
     """Doble clic en la fila de la actividad (por su ID) y devuelve su
-    inventario instalado, consultando el InventoryCache global (ver su
+    inventario instalado y desinstalado (campo "movimiento"), consultando el InventoryCache global (ver su
     docstring: los datos pueden haber llegado antes, no necesariamente
     durante esta apertura puntual)."""
     cell = page.locator(f'div.oj-datagrid-cell:has-text("{aid}")').first
@@ -611,8 +666,13 @@ async def open_activity_and_get_inventory(page, aid: str, inventory_cache: Inven
 DETAIL_COLS = ["CUADRILLA", "FECHA", "ID_ACTIVIDAD", "ORDEN_TRABAJO", "CLIENTE", "CIUDAD",
                "TIPO_ACTIVIDAD", "ESTADO_ACTIVIDAD", "TIPO_INVENTARIO", "DESCRIPCION",
                "MODELO", "SERIE", "ID_INVENTARIO", "CODIGO_SAP", "CANTIDAD"]
+DEINSTALL_COLS = ["CUADRILLA", "FECHA", "ID_ACTIVIDAD", "ORDEN_TRABAJO", "CLIENTE", "CIUDAD",
+                  "TIPO_ACTIVIDAD", "ESTADO_ACTIVIDAD", "TIPO_INVENTARIO", "DESCRIPCION",
+                  "MODELO", "SERIE_DESINSTALADA", "ID_INVENTARIO", "CODIGO_SAP", "CANTIDAD",
+                  "SERIE_INSTALADA_EN_REEMPLAZO"]
 SUMMARY_COLS = ["CUADRILLA", "FECHA", "ID_ACTIVIDAD", "ORDEN_TRABAJO", "CLIENTE", "CIUDAD",
-                "TIPO_ACTIVIDAD", "ESTADO_ACTIVIDAD", "N_ITEMS_CONSUMIDOS"]
+                "TIPO_ACTIVIDAD", "ESTADO_ACTIVIDAD", "N_ITEMS_CONSUMIDOS", "N_ITEMS_DESINSTALADOS"]
+DEINSTALL_SHEET = "Equipos Desinstalados"
 
 
 def _style_header(ws, cols):
@@ -632,12 +692,25 @@ def _style_header(ws, cols):
 def init_workbook(path: Path):
     if path.exists():
         wb = openpyxl.load_workbook(path)
+        # Excel generado por una versión anterior (sin desinstalados): se le
+        # agrega la hoja/columna nueva para que --resume siga funcionando.
+        if DEINSTALL_SHEET not in wb.sheetnames:
+            ws3 = wb.create_sheet(DEINSTALL_SHEET, 1)
+            _style_header(ws3, DEINSTALL_COLS)
+            ws3.freeze_panes = "A2"
+        ws2 = wb["Resumen Actividades"]
+        if ws2.max_column < len(SUMMARY_COLS):
+            ws2.cell(row=1, column=len(SUMMARY_COLS), value=SUMMARY_COLS[-1])._style = \
+                ws2.cell(row=1, column=1)._style
         return wb
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Consumo Detallado"
     _style_header(ws, DETAIL_COLS)
     ws.freeze_panes = "A2"
+    ws3 = wb.create_sheet(DEINSTALL_SHEET)
+    _style_header(ws3, DEINSTALL_COLS)
+    ws3.freeze_panes = "A2"
     ws2 = wb.create_sheet("Resumen Actividades")
     _style_header(ws2, SUMMARY_COLS)
     ws2.freeze_panes = "A2"
@@ -673,27 +746,42 @@ def _sap_cell_value(it):
 def append_activity(wb, crew, fecha, act, items):
     ws = wb["Consumo Detallado"]
     ws2 = wb["Resumen Actividades"]
+    ws3 = wb[DEINSTALL_SHEET]
     warn_fill = PatternFill("solid", fgColor="FFF2CC")
     thin = Side(style="thin", color="D9D9D9")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-    for it in items:
-        sap, warn = _sap_cell_value(it)
-        row_vals = [crew, fecha, act["aid"], act["orden"], act["cliente"], act["ciudad"], act["tipo"],
-                    act["estado"], it["tipo"], it["descripcion"], it["modelo"], it["serie"],
-                    it["id_inventario"], sap, it["cantidad"]]
-        ws.append(row_vals)
-        row_idx = ws.max_row
-        for c in range(1, len(DETAIL_COLS) + 1):
-            cell = ws.cell(row=row_idx, column=c)
+    installed = [it for it in items if it["movimiento"] == "INSTALADO"]
+    removed = [it for it in items if it["movimiento"] == "DESINSTALADO"]
+    serial_by_invid = {it["id_inventario"]: it["serie"] for it in installed}
+
+    def _append_row(sheet, ncols, row_vals, warn):
+        sheet.append(row_vals)
+        row_idx = sheet.max_row
+        for c in range(1, ncols + 1):
+            cell = sheet.cell(row=row_idx, column=c)
             cell.font = Font(name="Arial", size=10)
             cell.border = border
-        if warn:
-            for c in range(1, len(DETAIL_COLS) + 1):
-                ws.cell(row=row_idx, column=c).fill = warn_fill
+            if warn:
+                cell.fill = warn_fill
+
+    for it in installed:
+        sap, warn = _sap_cell_value(it)
+        _append_row(ws, len(DETAIL_COLS),
+                    [crew, fecha, act["aid"], act["orden"], act["cliente"], act["ciudad"], act["tipo"],
+                     act["estado"], it["tipo"], it["descripcion"], it["modelo"], it["serie"],
+                     it["id_inventario"], sap, it["cantidad"]], warn)
+
+    for it in removed:
+        sap, warn = _sap_cell_value(it)
+        _append_row(ws3, len(DEINSTALL_COLS),
+                    [crew, fecha, act["aid"], act["orden"], act["cliente"], act["ciudad"], act["tipo"],
+                     act["estado"], it["tipo"], it["descripcion"], it["modelo"], it["serie"],
+                     it["id_inventario"], sap, it["cantidad"],
+                     serial_by_invid.get(it["id_cambio"], "")], warn)
 
     ws2.append([crew, fecha, act["aid"], act["orden"], act["cliente"], act["ciudad"], act["tipo"],
-                act["estado"], len(items)])
+                act["estado"], len(installed), len(removed)])
     row_idx = ws2.max_row
     for c in range(1, len(SUMMARY_COLS) + 1):
         ws2.cell(row=row_idx, column=c).font = Font(name="Arial", size=10)
@@ -702,7 +790,8 @@ def append_activity(wb, crew, fecha, act, items):
 
 def autosize_and_save(wb, path: Path):
     for ws, widths in [(wb["Consumo Detallado"], [16, 12, 13, 16, 28, 16, 20, 14, 14, 38, 16, 20, 13, 34, 10]),
-                        (wb["Resumen Actividades"], [16, 12, 13, 16, 28, 16, 20, 14, 18])]:
+                        (wb[DEINSTALL_SHEET], [16, 12, 13, 16, 28, 16, 20, 14, 14, 38, 16, 20, 13, 34, 10, 28]),
+                        (wb["Resumen Actividades"], [16, 12, 13, 16, 28, 16, 20, 14, 18, 22])]:
         for i, w in enumerate(widths, 1):
             ws.column_dimensions[get_column_letter(i)].width = w
         ws.auto_filter.ref = f"A1:{get_column_letter(ws.max_column)}{ws.max_row}"
@@ -786,6 +875,7 @@ async def run(args):
                 except Exception:
                     pass
             raise ultimo_error
+        await ensure_show_inactive(page)
         await expand_crew_tree(page)
 
         for crew in cfg["crews"]:
@@ -830,7 +920,9 @@ async def run(args):
                         break  # no pudimos recuperar el estado: pasamos a la siguiente cuadrilla
                     continue
 
-                print(f"  - {act['aid']} ({act['tipo']}, {act['estado']}): {len(items)} item(s).")
+                n_des = sum(1 for it in items if it["movimiento"] == "DESINSTALADO")
+                print(f"  - {act['aid']} ({act['tipo']}, {act['estado']}): "
+                      f"{len(items) - n_des} instalado(s), {n_des} desinstalado(s).")
                 append_activity(wb, crew, args.date, act, items)
 
                 # volver a la lista de la cuadrilla para la siguiente actividad
