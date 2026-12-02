@@ -61,10 +61,16 @@ Actividades" sheet of the target Excel file):
 python ofsc_scraper.py --date 2026-09-08 --output consumo_2026-09-08.xlsx --resume
 ```
 
-There is no test suite, linter, or build step in this repo — it's a single
-script exercised by running it against the live OFSC instance. `python3 -m
-py_compile ofsc_scraper.py` is the only available sanity check (syntax
-only — it won't catch a broken selector or a changed endpoint).
+Tests (stdlib `unittest`, no extra deps) cover the pure parts — JSON
+parsing, caches, Excel layout/migration — not the browser flow:
+
+```bash
+venv/bin/python -m unittest discover -s tests
+```
+
+They can't catch a broken selector or a changed endpoint; that still needs
+a live run (`python3 -m py_compile ofsc_scraper.py` for syntax). No linter or
+build step.
 
 ## Configuration (`config.json`)
 
@@ -145,6 +151,31 @@ activity's inventory). Live investigation on this instance found:
   `inv_change_invid` = on an equipment swap, the installed and deinstalled
   items point at each other's `invid` (verified live) — used to fill
   `SERIE_INSTALADA_EN_REEMPLAZO`.
+- **Activity data not in the grid** — `ActivityInfoCache`, a second global
+  session-lifetime listener with the same design and rationale as
+  `InventoryCache`, reads `delta.Activity[aid]` from `m=sync&a=write` when
+  the activity is opened (all verified live): `caddress` = exact
+  "Dirección" (fallback: grid's `GRID_ADDRESS_FIELD` `"-78455"`, address +
+  city + province concatenated), `customer_number` = "Número de cuenta"
+  (warehouse's "Cód. Cliente"), and closing causes `ACTIVITY_CAUSE_FIELDS`
+  (`296`/`297`/`298` = Causas Internet/Telefonía/Televisión, enum codes
+  like `ONT_NO_ENCIENDE`). Numeric property ids are instance-specific;
+  their meaning comes from `delta.AttributeDescription` (`label`/`title`)
+  in the same sync responses — use that to look up any new one. Inventory
+  item extras: `216` = Causa Mantenimiento, `282` = Observaciones
+  Desinstalación.
+- **"Equipos Desinstalados" sheet = warehouse ("bodega") format**:
+  `WAREHOUSE_COLS` are the exact 13 headers/order of their "EQUIPO DE
+  RETIRO" template, followed by our own control columns. Their
+  "Diagnóstico Canal de Ingreso" has no OFSC equivalent; `_diagnostico()`
+  builds it from the causes above (product decision, see conversation).
+  "Fecha de Ingreso (Recuperado)", "Entrega Accesorio", "Antena Rota" do
+  not exist in OFSC (checked all ~400 AttributeDescription entries) and
+  are left blank for the warehouse to fill — don't invent them.
+- **Old Excel files + `--resume`**: `_migrate_headers()` inserts missing
+  columns by header name (Consumo/Resumen); the deinstall sheet, whose
+  layout changed entirely, is rewritten by `_rebuild_sheet()` using
+  `OLD_DEINSTALL_RENAME`.
 - **Identification business rule (`_sap_cell_value()`)**: for "Equipos" the
   serial number alone is sufficient identification — OFSC almost never
   exposes a SAP code for equipment in the intercepted data, and that's

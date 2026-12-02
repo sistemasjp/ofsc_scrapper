@@ -81,6 +81,7 @@ el mismo --output y usa --resume para saltar cuadrillas ya completas.
 
 import argparse
 import asyncio
+import copy
 import getpass
 import json
 import os
@@ -529,6 +530,12 @@ def _parse_city_from_zone(aworkzone: str) -> str:
     return parts[1].strip() if len(parts) >= 2 else ""
 
 
+# Campo de activitiesRows (m=Grid&a=get) con la dirección concatenada con
+# ciudad y provincia (verificado en vivo, 2026-12-02). Es un id interno de
+# columna de esta instancia, no un nombre estándar.
+GRID_ADDRESS_FIELD = "-78455"
+
+
 def extract_activities_rows(grid_json: dict):
     """Devuelve lista de dicts normalizados desde activitiesRows."""
     rows = grid_json.get("activitiesRows") or []
@@ -541,6 +548,10 @@ def extract_activities_rows(grid_json: dict):
             "cliente": (r.get("cname") or "").strip(),
             "estado": r.get("astatus") or "",
             "ciudad": _parse_city_from_zone(r.get("aworkzone") or ""),
+            # Respaldo: columna calculada de la grilla, dirección + ciudad +
+            # provincia concatenadas. La dirección exacta (caddress) llega al
+            # abrir la actividad; ver ActivityInfoCache.
+            "direccion": (r.get(GRID_ADDRESS_FIELD) or "").strip(),
         })
     return out
 
@@ -565,11 +576,15 @@ def _parse_inventory_item(inv_id, it):
         "id_cambio": str(change) if change not in (None, "") else "",
         "tipo": "Equipos" if invtype == 1 else "Materiales",
         "descripcion": it.get("200") or "",
-        "modelo": it.get("187") or "",
+        "modelo": (it.get("187") or "").strip(),
         "serie": it.get("invsn") or "",
         "id_inventario": str(it.get("invid") or inv_id),
         "codigo_sap": str(int(sap_raw)) if sap_raw not in (None, "") else None,
         "cantidad": it.get("quantity"),
+        # Propiedades del ítem (nombres según delta.AttributeDescription):
+        # 216 = XI_CAUSA_MANTENIMIENTO, 282 = I_OBS_DES (Observaciones Desinstalación).
+        "causa_mantenimiento": (it.get("216") or "").strip(),
+        "obs_desinstalacion": (it.get("282") or "").strip(),
     }
 
 
@@ -614,6 +629,59 @@ class InventoryCache:
     async def items_for(self, aid):
         await self._drain()
         return list(self.by_aid.get(str(aid), {}).values())
+
+
+# Causas registradas por el técnico al cerrar (delta.AttributeDescription):
+# 296 = XA_CAUSA_INTERNET, 297 = XA_CAUSA_TELEFONIA, 298 = XA_CAUSA_TELEVISION.
+ACTIVITY_CAUSE_FIELDS = ["296", "297", "298"]
+
+
+class ActivityInfoCache:
+    """Datos de la actividad que no vienen en la grilla, tomados de
+    delta.Activity[aid] de las respuestas m=sync&a=write al abrirla
+    (verificado en vivo): dirección exacta del campo "Dirección" del detalle
+    (caddress), código de cliente / "Número de cuenta" (customer_number) y
+    causas del cierre (ACTIVITY_CAUSE_FIELDS). Mismo patrón que
+    InventoryCache, y por el mismo motivo: listener global para toda la
+    sesión, porque el dato puede haber llegado antes."""
+
+    def __init__(self):
+        self.by_aid = {}  # aid_str -> {"direccion", "cod_cliente", "causas": {campo: valor}}
+        self._pending = []
+
+    def listener(self, resp):
+        if _is_sync_write(resp):
+            self._pending.append(resp)
+
+    def _ingest(self, aid, a):
+        info = self.by_aid.setdefault(str(a.get("aid") or aid),
+                                      {"direccion": "", "cod_cliente": "", "causas": {}})
+        # Un delta parcial que no trae (o trae vacío) un campo no borra lo conocido.
+        for key, field in [("direccion", "caddress"), ("cod_cliente", "customer_number")]:
+            val = str(a.get(field) or "").strip()
+            if val:
+                info[key] = val
+        for field in ACTIVITY_CAUSE_FIELDS:
+            val = str(a.get(field) or "").strip()
+            if val:
+                info["causas"][field] = val
+
+    async def _drain(self):
+        pending, self._pending = self._pending, []
+        for resp in pending:
+            try:
+                data = await resp.json()
+            except Exception:
+                continue
+            acts = ((data or {}).get("delta") or {}).get("Activity") or {}
+            for aid, a in acts.items():
+                self._ingest(aid, a)
+
+    async def info_for(self, aid):
+        await self._drain()
+        info = self.by_aid.get(str(aid)) or {"direccion": "", "cod_cliente": "", "causas": {}}
+        causas = [info["causas"][f] for f in ACTIVITY_CAUSE_FIELDS if f in info["causas"]]
+        return {"direccion": info["direccion"], "cod_cliente": info["cod_cliente"], "causas": causas}
 
 
 async def open_activity_and_get_inventory(page, aid: str, inventory_cache: InventoryCache):
@@ -663,14 +731,26 @@ async def open_activity_and_get_inventory(page, aid: str, inventory_cache: Inven
 # ---------------------------------------------------------------------------
 # EXCEL
 # ---------------------------------------------------------------------------
-DETAIL_COLS = ["CUADRILLA", "FECHA", "ID_ACTIVIDAD", "ORDEN_TRABAJO", "CLIENTE", "CIUDAD",
+DETAIL_COLS = ["CUADRILLA", "FECHA", "ID_ACTIVIDAD", "ORDEN_TRABAJO", "CLIENTE", "DIRECCION", "CIUDAD",
                "TIPO_ACTIVIDAD", "ESTADO_ACTIVIDAD", "TIPO_INVENTARIO", "DESCRIPCION",
                "MODELO", "SERIE", "ID_INVENTARIO", "CODIGO_SAP", "CANTIDAD"]
-DEINSTALL_COLS = ["CUADRILLA", "FECHA", "ID_ACTIVIDAD", "ORDEN_TRABAJO", "CLIENTE", "CIUDAD",
-                  "TIPO_ACTIVIDAD", "ESTADO_ACTIVIDAD", "TIPO_INVENTARIO", "DESCRIPCION",
-                  "MODELO", "SERIE_DESINSTALADA", "ID_INVENTARIO", "CODIGO_SAP", "CANTIDAD",
-                  "SERIE_INSTALADA_EN_REEMPLAZO"]
-SUMMARY_COLS = ["CUADRILLA", "FECHA", "ID_ACTIVIDAD", "ORDEN_TRABAJO", "CLIENTE", "CIUDAD",
+# Hoja de desinstalados: primero las 13 columnas del formato "EQUIPO DE
+# RETIRO" de bodega, con sus nombres y orden exactos (para copiar/pegar en
+# su archivo); después columnas de control propias. Las tres últimas de
+# bodega no existen en OFSC (las llena bodega al recibir el equipo).
+WAREHOUSE_COLS = ["Ciudad", "OT", "Fecha OT", "Tipo de OT", "Cód. Cliente",
+                  "Diagnóstico Canal de Ingreso", "Dirección de Cliente", "Nombre de Cliente",
+                  "Modelo de Equipo", "Serie1", "Fecha de Ingreso (Recuperado)",
+                  "Entrega Accesorio", "Antena Rota"]
+DEINSTALL_COLS = WAREHOUSE_COLS + ["CUADRILLA", "ID_ACTIVIDAD", "ESTADO_ACTIVIDAD", "TIPO_INVENTARIO",
+                                   "DESCRIPCION", "ID_INVENTARIO", "CODIGO_SAP", "CANTIDAD",
+                                   "SERIE_INSTALADA_EN_REEMPLAZO"]
+# Nombres de la hoja de desinstalados de versiones anteriores -> actuales.
+OLD_DEINSTALL_RENAME = {"CIUDAD": "Ciudad", "ORDEN_TRABAJO": "OT", "FECHA": "Fecha OT",
+                        "TIPO_ACTIVIDAD": "Tipo de OT", "DIRECCION": "Dirección de Cliente",
+                        "CLIENTE": "Nombre de Cliente", "MODELO": "Modelo de Equipo",
+                        "SERIE_DESINSTALADA": "Serie1"}
+SUMMARY_COLS = ["CUADRILLA", "FECHA", "ID_ACTIVIDAD", "ORDEN_TRABAJO", "CLIENTE", "DIRECCION", "CIUDAD",
                 "TIPO_ACTIVIDAD", "ESTADO_ACTIVIDAD", "N_ITEMS_CONSUMIDOS", "N_ITEMS_DESINSTALADOS"]
 DEINSTALL_SHEET = "Equipos Desinstalados"
 
@@ -689,6 +769,47 @@ def _style_header(ws, cols):
         cell.border = border
 
 
+def _migrate_headers(ws, cols):
+    """Inserta en su posición las columnas que falten en un Excel generado
+    por una versión anterior (p.ej. DIRECCION, N_ITEMS_DESINSTALADOS),
+    desplazando los datos existentes, para que --resume siga funcionando.
+    Las filas viejas quedan con la celda nueva vacía."""
+    for idx, name in enumerate(cols, 1):
+        if name in [c.value for c in ws[1]]:
+            continue
+        if idx <= ws.max_column:
+            ws.insert_cols(idx)
+        cell = ws.cell(row=1, column=idx, value=name)
+        cell._style = copy.copy(ws.cell(row=1, column=1)._style)
+
+
+def _as_date(fecha):
+    """'YYYY-MM-DD' -> datetime (Excel lo guarda como fecha real, como en
+    el formato de bodega). Cualquier otra cosa se deja tal cual."""
+    if isinstance(fecha, str):
+        try:
+            return datetime.strptime(fecha, "%Y-%m-%d")
+        except ValueError:
+            return fecha
+    return fecha
+
+
+def _rebuild_sheet(ws, cols, rename):
+    """Reescribe una hoja de una versión anterior con otro orden/nombres de
+    columnas: lee cada fila por nombre de encabezado (aplicando `rename`),
+    y la vuelve a escribir en el orden de `cols`. Lo que no exista queda
+    vacío. Solo se usa si los encabezados no coinciden ya con `cols`."""
+    old_headers = [rename.get(c.value, c.value) for c in ws[1]]
+    rows = [dict(zip(old_headers, r)) for r in ws.iter_rows(min_row=2, values_only=True)
+            if any(v not in (None, "") for v in r)]
+    ws.delete_rows(1, ws.max_row)
+    _style_header(ws, cols)
+    for r in rows:
+        if "Fecha OT" in r:
+            r["Fecha OT"] = _as_date(r["Fecha OT"])
+        ws.append([r.get(c) for c in cols])
+
+
 def init_workbook(path: Path):
     if path.exists():
         wb = openpyxl.load_workbook(path)
@@ -698,10 +819,10 @@ def init_workbook(path: Path):
             ws3 = wb.create_sheet(DEINSTALL_SHEET, 1)
             _style_header(ws3, DEINSTALL_COLS)
             ws3.freeze_panes = "A2"
-        ws2 = wb["Resumen Actividades"]
-        if ws2.max_column < len(SUMMARY_COLS):
-            ws2.cell(row=1, column=len(SUMMARY_COLS), value=SUMMARY_COLS[-1])._style = \
-                ws2.cell(row=1, column=1)._style
+        if [c.value for c in wb[DEINSTALL_SHEET][1]] != DEINSTALL_COLS:
+            _rebuild_sheet(wb[DEINSTALL_SHEET], DEINSTALL_COLS, OLD_DEINSTALL_RENAME)
+        for name, cols in [("Consumo Detallado", DETAIL_COLS), ("Resumen Actividades", SUMMARY_COLS)]:
+            _migrate_headers(wb[name], cols)
         return wb
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -743,6 +864,27 @@ def _sap_cell_value(it):
     return "SIN CODIGO SAP - VERIFICAR", True
 
 
+def _readable_code(val):
+    """'ONT_NO_ENCIENDE' -> 'ONT NO ENCIENDE' (códigos de lista de OFSC);
+    el texto libre se deja igual."""
+    return val.replace("_", " ") if val and " " not in val and "_" in val else val
+
+
+def _diagnostico(act, it):
+    """'Diagnóstico Canal de Ingreso' de bodega. OFSC no tiene un campo con
+    ese nombre; se arma con lo que sí registra el técnico, sin repetir:
+    causa de mantenimiento del equipo, causas de la actividad (internet /
+    telefonía / TV) y observaciones de desinstalación del equipo."""
+    parts = [it.get("causa_mantenimiento", "")] + list(act.get("causas") or []) + \
+            [it.get("obs_desinstalacion", "")]
+    out = []
+    for p in parts:
+        p = _readable_code((p or "").strip())
+        if p and p not in out:
+            out.append(p)
+    return " / ".join(out)
+
+
 def append_activity(wb, crew, fecha, act, items):
     ws = wb["Consumo Detallado"]
     ws2 = wb["Resumen Actividades"]
@@ -768,19 +910,22 @@ def append_activity(wb, crew, fecha, act, items):
     for it in installed:
         sap, warn = _sap_cell_value(it)
         _append_row(ws, len(DETAIL_COLS),
-                    [crew, fecha, act["aid"], act["orden"], act["cliente"], act["ciudad"], act["tipo"],
+                    [crew, fecha, act["aid"], act["orden"], act["cliente"], act["direccion"], act["ciudad"], act["tipo"],
                      act["estado"], it["tipo"], it["descripcion"], it["modelo"], it["serie"],
                      it["id_inventario"], sap, it["cantidad"]], warn)
 
     for it in removed:
         sap, warn = _sap_cell_value(it)
         _append_row(ws3, len(DEINSTALL_COLS),
-                    [crew, fecha, act["aid"], act["orden"], act["cliente"], act["ciudad"], act["tipo"],
-                     act["estado"], it["tipo"], it["descripcion"], it["modelo"], it["serie"],
+                    [act["ciudad"], act["orden"], _as_date(fecha), act["tipo"], act.get("cod_cliente", ""),
+                     _diagnostico(act, it), act["direccion"], act["cliente"], it["modelo"], it["serie"],
+                     None, None, None,
+                     crew, act["aid"], act["estado"], it["tipo"], it["descripcion"],
                      it["id_inventario"], sap, it["cantidad"],
                      serial_by_invid.get(it["id_cambio"], "")], warn)
+        ws3.cell(row=ws3.max_row, column=DEINSTALL_COLS.index("Fecha OT") + 1).number_format = "yyyy-mm-dd"
 
-    ws2.append([crew, fecha, act["aid"], act["orden"], act["cliente"], act["ciudad"], act["tipo"],
+    ws2.append([crew, fecha, act["aid"], act["orden"], act["cliente"], act["direccion"], act["ciudad"], act["tipo"],
                 act["estado"], len(installed), len(removed)])
     row_idx = ws2.max_row
     for c in range(1, len(SUMMARY_COLS) + 1):
@@ -789,9 +934,10 @@ def append_activity(wb, crew, fecha, act, items):
 
 
 def autosize_and_save(wb, path: Path):
-    for ws, widths in [(wb["Consumo Detallado"], [16, 12, 13, 16, 28, 16, 20, 14, 14, 38, 16, 20, 13, 34, 10]),
-                        (wb[DEINSTALL_SHEET], [16, 12, 13, 16, 28, 16, 20, 14, 14, 38, 16, 20, 13, 34, 10, 28]),
-                        (wb["Resumen Actividades"], [16, 12, 13, 16, 28, 16, 20, 14, 18, 22])]:
+    for ws, widths in [(wb["Consumo Detallado"], [16, 12, 13, 16, 28, 40, 16, 20, 14, 14, 38, 16, 20, 13, 34, 10]),
+                        (wb[DEINSTALL_SHEET], [14, 18, 12, 20, 14, 34, 40, 34, 20, 22, 16, 12, 12,
+                                             16, 13, 14, 14, 38, 13, 20, 10, 28]),
+                        (wb["Resumen Actividades"], [16, 12, 13, 16, 28, 40, 16, 20, 14, 18, 22])]:
         for i, w in enumerate(widths, 1):
             ws.column_dimensions[get_column_letter(i)].width = w
         ws.auto_filter.ref = f"A1:{get_column_letter(ws.max_column)}{ws.max_row}"
@@ -828,6 +974,8 @@ async def run(args):
         # Registrado una sola vez para toda la sesión: ver InventoryCache.
         inventory_cache = InventoryCache()
         page.on("response", inventory_cache.listener)
+        activity_info_cache = ActivityInfoCache()
+        page.on("response", activity_info_cache.listener)
 
         await do_login(page, cfg["base_url"], args.auto_login)
 
@@ -920,6 +1068,10 @@ async def run(args):
                         break  # no pudimos recuperar el estado: pasamos a la siguiente cuadrilla
                     continue
 
+                info = await activity_info_cache.info_for(act["aid"])
+                act["direccion"] = info["direccion"] or act["direccion"]
+                act["cod_cliente"] = info["cod_cliente"]
+                act["causas"] = info["causas"]
                 n_des = sum(1 for it in items if it["movimiento"] == "DESINSTALADO")
                 print(f"  - {act['aid']} ({act['tipo']}, {act['estado']}): "
                       f"{len(items) - n_des} instalado(s), {n_des} desinstalado(s).")

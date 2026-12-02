@@ -129,7 +129,7 @@ Excel indicado, y sigue con las que faltan.
 Un `.xlsx` con tres hojas:
 
 - **Consumo Detallado**: una fila por material/equipo consumido, con
-  cuadrilla, fecha, actividad, orden, cliente, **ciudad**, tipo y estado de
+  cuadrilla, fecha, actividad, orden, cliente, **dirección**, **ciudad**, tipo y estado de
   la actividad, tipo de inventario, descripción, modelo, serie, ID de
   inventario, código SAP y cantidad. Regla de identificación: para
   **Equipos** basta con el número de serie (OFSC casi nunca expone su
@@ -139,9 +139,23 @@ Un `.xlsx` con tres hojas:
   Materiales sin código SAP).
 - **Equipos Desinstalados**: una fila por cada ítem de la sección
   "Desinstalado" de la Lista de inventarios (lo retirado al cliente), con
-  las mismas columnas que la hoja anterior más
-  `SERIE_INSTALADA_EN_REEMPLAZO`: en un cambio de equipo, el serial del
-  equipo nuevo que se instaló en su lugar (vacío si no fue un reemplazo).
+  el **formato "EQUIPO DE RETIRO" de bodega**: sus 13 columnas primero,
+  con los mismos nombres y en el mismo orden, para copiarlas tal cual
+  (Ciudad, OT, Fecha OT, Tipo de OT, Cód. Cliente, Diagnóstico Canal de
+  Ingreso, Dirección de Cliente, Nombre de Cliente, Modelo de Equipo,
+  Serie1, Fecha de Ingreso (Recuperado), Entrega Accesorio, Antena Rota).
+  - *Cód. Cliente* = "Número de cuenta" del cliente en OFSC.
+  - *Diagnóstico Canal de Ingreso*: OFSC no tiene un campo con ese nombre;
+    se arma con lo que registra el técnico (causa de mantenimiento del
+    equipo, causas internet/telefonía/TV de la actividad, observaciones de
+    desinstalación del equipo), separado por " / ".
+  - *Fecha de Ingreso (Recuperado)*, *Entrega Accesorio* y *Antena Rota* no
+    existen en OFSC: quedan vacías para que las llene bodega.
+
+  Después vienen columnas de control: cuadrilla, ID de actividad, estado,
+  tipo de inventario, descripción, ID de inventario, código SAP, cantidad y
+  `SERIE_INSTALADA_EN_REEMPLAZO` (en un cambio de equipo, el serial del
+  equipo nuevo que se instaló en su lugar).
 - **Resumen Actividades**: una fila por cada actividad "finalizada" que el
   script realmente abrió (con su estado, ciudad, y cuántos ítems instaló y
   desinstaló — puede ser 0 si de verdad no movió nada). Las actividades que nunca se
